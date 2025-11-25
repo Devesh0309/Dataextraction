@@ -1,0 +1,686 @@
+import React, { useState, useEffect } from 'react';
+import * as XLSX from 'xlsx';
+import { 
+  LayoutDashboard, 
+  Upload, 
+  FileText, 
+  Settings, 
+  CheckCircle, 
+  Clock, 
+  AlertCircle, 
+  BarChart3, 
+  Search, 
+  X, 
+  ChevronRight, 
+  Loader2,
+  RefreshCw,
+  Database,
+  Download,
+  History,
+  ArrowRight
+} from 'lucide-react';
+
+// --- Constants from Specification ---
+// Base URL defined in Spec [cite: 6]
+const DEFAULT_BASE_URL = "https://api.doc-analyzer.bitxiatech.com"; 
+// Default Project ID [cite: 25]
+const DEFAULT_PROJECT_ID = "68cbb926d7fd7fbf19a9945f"; 
+// Default Document Type ID [cite: 26]
+const DEFAULT_DOC_TYPE_ID = "68cbbcc748a2a9f7fa16ec16"; 
+
+// --- Components ---
+
+const Card = ({ children, className = "" }) => (
+  <div className={`bg-white rounded-xl border border-slate-200 shadow-sm ${className}`}>
+    {children}
+  </div>
+);
+
+const Badge = ({ status }) => {
+  const styles = {
+    completed: "bg-emerald-100 text-emerald-700 border-emerald-200",
+    processing: "bg-blue-100 text-blue-700 border-blue-200",
+    pending: "bg-amber-100 text-amber-700 border-amber-200",
+    failed: "bg-red-100 text-red-700 border-red-200",
+  };
+  
+  const icons = {
+    completed: <CheckCircle size={14} className="mr-1" />,
+    processing: <Loader2 size={14} className="mr-1 animate-spin" />,
+    pending: <Clock size={14} className="mr-1" />,
+    failed: <AlertCircle size={14} className="mr-1" />,
+  };
+
+  const normalizedStatus = status?.toLowerCase() || 'pending';
+
+  return (
+    <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium border ${styles[normalizedStatus] || styles.pending}`}>
+      {icons[normalizedStatus]}
+      {status || 'Unknown'}
+    </span>
+  );
+};
+
+const StatCard = ({ title, value, icon: Icon, colorClass }) => (
+  <Card className="p-4 flex items-center justify-between transition-all hover:shadow-md">
+    <div>
+      <p className="text-xs font-medium text-slate-500 mb-1">{title}</p>
+      <h3 className="text-xl font-bold text-slate-900">{value}</h3>
+    </div>
+    <div className={`p-2 rounded-full ${colorClass} bg-opacity-10`}>
+      <Icon className={colorClass.replace('bg-', 'text-')} size={20} />
+    </div>
+  </Card>
+);
+
+const SimpleTableRenderer = ({ content }) => {
+  if (!content) return null;
+  const lines = content.trim().split('\n').filter(line => line.trim());
+  if (lines.length < 2) return <div className="whitespace-pre-wrap">{content}</div>;
+  const parseRow = (rowStr) => rowStr.split('|').filter(cell => cell !== '').map(c => c.trim());
+  const headers = parseRow(lines[0]);
+  const bodyRows = lines.slice(1).filter(line => !line.match(/^\|?[\s-]+\|?$/));
+
+  return (
+    <div className="overflow-x-auto border border-slate-200 rounded-lg mt-2 mb-1">
+      <table className="min-w-full divide-y divide-slate-200 text-sm">
+        <thead className="bg-slate-50">
+          <tr>
+            {headers.map((h, i) => (
+              <th key={i} className="px-3 py-2 text-left font-semibold text-slate-600 uppercase tracking-wider text-xs">
+                {h}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody className="bg-white divide-y divide-slate-200">
+          {bodyRows.map((line, i) => {
+            const cells = parseRow(line);
+            return (
+              <tr key={i} className="hover:bg-slate-50 transition-colors">
+                {cells.map((cell, j) => (
+                  <td key={j} className="px-3 py-2 whitespace-normal text-slate-700">
+                    {cell}
+                  </td>
+                ))}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+};
+
+// --- Main Application ---
+
+export default function App() {
+  // --- State ---
+  const [view, setView] = useState('dashboard'); 
+  const [apiKey, setApiKey] = useState('');
+  const [projectId, setProjectId] = useState(DEFAULT_PROJECT_ID);
+  const [docTypeId, setDocTypeId] = useState(DEFAULT_DOC_TYPE_ID);
+    
+  const [summary, setSummary] = useState(null);
+  const [recentRequests, setRecentRequests] = useState([]);
+  const [loading, setLoading] = useState(false); // List loading
+  const [detailsLoading, setDetailsLoading] = useState(false); // Specific item loading
+  const [error, setError] = useState(null);
+   
+  const [selectedRequest, setSelectedRequest] = useState(null);
+
+  // --- API Helpers ---
+  const getHeaders = () => ({
+    'Authorization': `Bearer ${apiKey}`, // [cite: 13]
+  });
+
+  const handleApiError = (err) => {
+    console.error("❌ [API ERROR]:", err);
+    setError(err.message || "An unexpected error occurred");
+    setTimeout(() => setError(null), 5000);
+  };
+
+  // --- Excel Export Helper ---
+  const handleDownloadExcel = () => {
+    if (!selectedRequest) return;
+    const data = selectedRequest;
+    const rows = [];
+
+    rows.push({ Key: "METADATA", Value: "", Confidence: "" });
+    rows.push({ Key: "File Name", Value: data.file_name });
+    rows.push({ Key: "Request ID", Value: data.request_id });
+    rows.push({ Key: "Status", Value: data.status });
+    rows.push({ Key: "File Type", Value: data.file_type });
+    rows.push({ Key: "Upload Date", Value: data.requested_at });
+    rows.push({ Key: "Processing Time", Value: `${data.processing_time}s` });
+    rows.push({ Key: "", Value: "", Confidence: "" }); 
+
+    if (data.extracted_data) {
+        rows.push({ Key: "EXTRACTED DATA", Value: "", Confidence: "" });
+        Object.entries(data.extracted_data).forEach(([key, content]) => {
+            if (['overall_confidence_score', 'processing_time', 'api_key_used'].includes(key)) return;
+            let cellValue = content;
+            let cellConf = "N/A";
+            if (typeof content === 'object' && content !== null) {
+                cellValue = content.value;
+                cellConf = content.confidence_score ? (content.confidence_score * 100).toFixed(2) + '%' : "N/A";
+            }
+            rows.push({
+                Key: key,
+                Value: typeof cellValue === 'string' ? cellValue : JSON.stringify(cellValue),
+                Confidence: cellConf
+            });
+        });
+        if (data.extracted_data.overall_confidence_score) {
+            rows.push({ Key: "", Value: "", Confidence: "" });
+            rows.push({ Key: "Overall Confidence", Value: (data.extracted_data.overall_confidence_score * 100).toFixed(2) + '%', Confidence: "" });
+        }
+    }
+
+    const worksheet = XLSX.utils.json_to_sheet(rows);
+    const wscols = [{ wch: 30 }, { wch: 60 }, { wch: 15 }];
+    worksheet['!cols'] = wscols;
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, "Extraction Results");
+    const fileName = `Extraction_${data.file_name || 'doc'}_${new Date().getTime()}.xlsx`;
+    XLSX.writeFile(workbook, fileName);
+  };
+
+  // --- Actions ---
+
+  const fetchSummary = async () => {
+    if (!apiKey) return;
+    try {
+      const res = await fetch(`${DEFAULT_BASE_URL}/api/v1/processing/summary?project_id=${projectId}`, { headers: getHeaders() });
+      if (!res.ok) throw new Error(`Summary fetch failed: ${res.status}`);
+      setSummary(await res.json());
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  // IMPLEMENTATION OF GET /api/v1/processing/ 
+  const fetchRequests = async () => {
+    if (!apiKey) return;
+    // Using query parameters as defined in Spec [cite: 108]
+    const url = `${DEFAULT_BASE_URL}/api/v1/processing/?project_id=${projectId}&limit=50`; 
+    setLoading(true);
+    try {
+      const res = await fetch(url, { headers: getHeaders() });
+      if (!res.ok) throw new Error(`List fetch failed: ${res.status}`);
+      const data = await res.json();
+      // Spec returns an array of request objects [cite: 115]
+      setRecentRequests(Array.isArray(data) ? data : []);
+    } catch (err) {
+      handleApiError(err);
+      setRecentRequests([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // IMPLEMENTATION OF GET /api/v1/processing/{request_id} 
+  const fetchRequestDetails = async (id) => {
+    if (!apiKey || !id) return;
+    const url = `${DEFAULT_BASE_URL}/api/v1/processing/${id}`;
+    setDetailsLoading(true);
+    try {
+      const res = await fetch(url, { headers: getHeaders() });
+      if (!res.ok) throw new Error(`Detail fetch failed: ${res.status}`);
+      const data = await res.json();
+      // Spec returns detailed request object [cite: 184]
+      setSelectedRequest(data);
+    } catch (err) {
+      handleApiError(err);
+    } finally {
+      setDetailsLoading(false);
+    }
+  };
+
+  // IMPLEMENTATION OF POST /api/v1/processing/ [cite: 27, 28]
+  const uploadDocument = async (file) => {
+    if (!apiKey) {
+      setError("Please configure API Key in Settings first.");
+      return;
+    }
+    
+    const url = `${DEFAULT_BASE_URL}/api/v1/processing/`;
+    
+    // Using multipart/form-data as required by Spec [cite: 31]
+    const formData = new FormData();
+    formData.append('project_id', projectId);
+    formData.append('document_type_id', docTypeId);
+    formData.append('file', file);
+    formData.append('force_refresh', 'false');
+
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: getHeaders(),
+        body: formData
+      });
+      
+      if (!res.ok) {
+        const errData = await res.json();
+        throw new Error(errData.error || "Upload failed");
+      }
+      
+      const data = await res.json(); 
+      console.log("✅ [API DATA] Upload Success:", data);
+
+      // Select this new request immediately to show loading state in the dashboard
+      setSelectedRequest(data);
+
+      // Refresh summary and list in background
+      fetchSummary();
+      fetchRequests();
+
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  // Polling Logic
+  useEffect(() => {
+    let interval;
+    if ((view === 'dashboard' || view === 'history') && apiKey) {
+      const hasPending = recentRequests.some(r => ['pending', 'processing'].includes(r.status));
+      const currentProcessing = selectedRequest && ['pending', 'processing'].includes(selectedRequest.status);
+
+      if (hasPending || currentProcessing) {
+        interval = setInterval(() => {
+            fetchRequests(); 
+            if (selectedRequest) fetchRequestDetails(selectedRequest.request_id);
+        }, 4000); 
+      }
+    }
+    return () => clearInterval(interval);
+  }, [view, apiKey, recentRequests, selectedRequest]);
+
+  // Initial Load
+  useEffect(() => {
+    if (apiKey) {
+      fetchSummary();
+      fetchRequests();
+    }
+  }, [apiKey, projectId]);
+
+  // --- Internal Components for Dashboard ---
+
+  const SidebarItem = ({ id, icon: Icon, label }) => (
+    <button
+      onClick={() => setView(id)}
+      className={`w-full flex items-center space-x-3 px-4 py-3 text-sm font-medium rounded-lg transition-colors ${
+        view === id 
+          ? 'bg-blue-50 text-blue-700' 
+          : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+      }`}
+    >
+      <Icon size={20} />
+      <span>{label}</span>
+    </button>
+  );
+
+  const UploadCard = () => {
+    const [dragActive, setDragActive] = useState(false);
+    const handleDrag = (e) => {
+      e.preventDefault(); e.stopPropagation();
+      if (e.type === "dragenter" || e.type === "dragover") setDragActive(true);
+      else if (e.type === "dragleave") setDragActive(false);
+    };
+    const handleDrop = (e) => {
+      e.preventDefault(); e.stopPropagation(); setDragActive(false);
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) uploadDocument(e.dataTransfer.files[0]);
+    };
+
+    return (
+        <Card className="p-4 text-center transition-all relative overflow-hidden">
+            <div 
+                className={`border-2 border-dashed rounded-lg p-6 transition-all ${
+                dragActive ? "border-blue-500 bg-blue-50" : "border-slate-200 hover:border-blue-400 hover:bg-slate-50"
+                }`}
+                onDragEnter={handleDrag} onDragLeave={handleDrag} onDragOver={handleDrag} onDrop={handleDrop}
+            >
+                <div className="w-10 h-10 bg-blue-100 text-blue-600 rounded-full flex items-center justify-center mx-auto mb-3">
+                    <Upload size={20} />
+                </div>
+                <h3 className="text-sm font-semibold text-slate-900 mb-1">Upload Document</h3>
+                <p className="text-xs text-slate-500 mb-4">Drag & drop PDF here</p>
+                
+                <input type="file" id="file-upload" className="hidden" accept=".pdf" onChange={(e) => e.target.files[0] && uploadDocument(e.target.files[0])} />
+                <label htmlFor="file-upload" className="inline-flex cursor-pointer items-center px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-md transition-colors">
+                    Browse Files
+                </label>
+            </div>
+        </Card>
+    );
+  };
+
+  // --- NEW SECTION: History List View ---
+  const HistoryView = () => (
+    <div className="flex flex-col h-full">
+        <div className="flex justify-between items-center mb-6">
+            <div>
+                <h2 className="text-2xl font-bold text-slate-900">Document History</h2>
+                <p className="text-sm text-slate-500 mt-1">View and manage all processed documents.</p>
+            </div>
+            <button onClick={fetchRequests} className="p-2 text-slate-500 hover:text-blue-600 rounded-full hover:bg-blue-50 transition-colors">
+                <RefreshCw size={18} className={loading ? "animate-spin" : ""} />
+            </button>
+        </div>
+
+        <Card className="flex-1 overflow-hidden flex flex-col">
+            {recentRequests.length === 0 && !loading ? (
+                 <div className="flex-1 flex flex-col items-center justify-center text-slate-400 p-10">
+                    <History size={48} className="mb-4 opacity-20" />
+                    <p>No documents processed yet.</p>
+                 </div>
+            ) : (
+                <div className="overflow-x-auto">
+                    <table className="min-w-full divide-y divide-slate-200 text-sm">
+                        <thead className="bg-slate-50">
+                            <tr>
+                                <th className="px-6 py-3 text-left text-xs font-semibold text-slate-500 uppercase tracking-wider">Document Name</th>
+                                <th className="px-6 py-3 text-left text-xs font-semibold text-slate-500 uppercase tracking-wider">Status</th>
+                                <th className="px-6 py-3 text-left text-xs font-semibold text-slate-500 uppercase tracking-wider">Date</th>
+                                <th className="px-6 py-3 text-left text-xs font-semibold text-slate-500 uppercase tracking-wider">Request ID</th>
+                                <th className="px-6 py-3 text-left text-xs font-semibold text-slate-500 uppercase tracking-wider">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody className="bg-white divide-y divide-slate-200">
+                            {recentRequests.map((req) => (
+                                <tr key={req.request_id} className="hover:bg-slate-50 transition-colors">
+                                    <td className="px-6 py-4 whitespace-nowrap font-medium text-slate-900">
+                                        <div className="flex items-center">
+                                            <FileText size={16} className="text-slate-400 mr-2" />
+                                            {req.file_name}
+                                        </div>
+                                    </td>
+                                    <td className="px-6 py-4 whitespace-nowrap">
+                                        <Badge status={req.status} />
+                                    </td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-slate-500">
+                                        {new Date(req.requested_at).toLocaleString()}
+                                    </td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-slate-400 font-mono text-xs">
+                                        {req.request_id.substring(0, 8)}...
+                                    </td>
+                                    <td className="px-6 py-4 whitespace-nowrap">
+                                        <button 
+                                            onClick={() => {
+                                                fetchRequestDetails(req.request_id);
+                                                setView('dashboard');
+                                            }}
+                                            className="text-blue-600 hover:text-blue-900 font-medium text-xs flex items-center"
+                                        >
+                                            View Details <ArrowRight size={12} className="ml-1" />
+                                        </button>
+                                    </td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            )}
+        </Card>
+    </div>
+  );
+
+  const DashboardView = () => (
+    <div className="flex flex-col h-full space-y-6">
+        {/* 1. Stats Row */}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4 flex-shrink-0">
+            <StatCard title="Total" value={summary?.total_requests || 0} icon={Database} colorClass="bg-blue-500 text-white" />
+            <StatCard title="Completed" value={summary?.completed_requests || 0} icon={CheckCircle} colorClass="bg-emerald-500 text-white" />
+            <StatCard title="Pending" value={(summary?.pending_requests || 0) + (summary?.processing_requests || 0)} icon={Clock} colorClass="bg-amber-500 text-white" />
+            <StatCard title="Avg Time" value={summary?.average_processing_time || 0} icon={BarChart3} colorClass="bg-indigo-500 text-white" />
+        </div>
+
+        {/* 2. Main Content Area (Split View) */}
+        <div className="flex-1 flex flex-col lg:flex-row gap-6 min-h-0 overflow-hidden">
+            
+            {/* Left Column: Upload + History List */}
+            <div className="w-full lg:w-1/3 flex flex-col gap-4 min-h-0">
+                {/* Upload Box */}
+                <UploadCard />
+
+                {/* Recent Files List */}
+                <Card className="flex-1 flex flex-col overflow-hidden">
+                    <div className="px-4 py-3 border-b border-slate-100 flex justify-between items-center bg-slate-50">
+                        <h3 className="font-semibold text-sm text-slate-700">Recent Files</h3>
+                        <button onClick={fetchRequests} className="text-slate-400 hover:text-blue-600 transition-colors">
+                            <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
+                        </button>
+                    </div>
+                    <div className="flex-1 overflow-y-auto">
+                        <table className="w-full text-left text-sm">
+                            <tbody className="divide-y divide-slate-100">
+                                {recentRequests.map((req) => (
+                                    <tr 
+                                        key={req.request_id} 
+                                        onClick={() => fetchRequestDetails(req.request_id)}
+                                        className={`cursor-pointer transition-colors ${selectedRequest?.request_id === req.request_id ? 'bg-blue-50' : 'hover:bg-slate-50'}`}
+                                    >
+                                        <td className="px-4 py-3">
+                                            <div className="flex items-center justify-between">
+                                                <div className="truncate max-w-[120px] font-medium text-slate-700">{req.file_name}</div>
+                                                <Badge status={req.status} />
+                                            </div>
+                                            <div className="text-[10px] text-slate-400 mt-1">{new Date(req.requested_at).toLocaleTimeString()} &bull; {new Date(req.requested_at).toLocaleDateString()}</div>
+                                        </td>
+                                    </tr>
+                                ))}
+                                {recentRequests.length === 0 && !loading && (
+                                    <tr><td className="px-4 py-8 text-center text-slate-400 text-xs">No recent files</td></tr>
+                                )}
+                            </tbody>
+                        </table>
+                    </div>
+                </Card>
+            </div>
+
+            {/* Right Column: Results / Details */}
+            <div className="w-full lg:w-2/3 flex flex-col min-h-0">
+                {selectedRequest ? (
+                    <Card className="flex-1 flex flex-col overflow-hidden shadow-md border-blue-200">
+                        {/* Header */}
+                        <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-white">
+                             <div className="truncate">
+                                <h2 className="text-lg font-bold text-slate-800 truncate">{selectedRequest.file_name || "Document Details"}</h2>
+                                <p className="text-xs text-slate-500 font-mono">{selectedRequest.request_id}</p>
+                             </div>
+                             <div className="flex items-center space-x-2">
+                                {selectedRequest.status === 'completed' && (
+                                    <button onClick={handleDownloadExcel} className="flex items-center space-x-1 bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg text-xs font-medium transition-colors shadow-sm">
+                                        <Download size={14} /> <span>Excel</span>
+                                    </button>
+                                )}
+                                <button onClick={() => setSelectedRequest(null)} className="text-slate-400 hover:text-slate-600"><X size={20} /></button>
+                             </div>
+                        </div>
+
+                        {/* Loading State */}
+                        {detailsLoading || ['pending', 'processing'].includes(selectedRequest.status) ? (
+                             <div className="flex-1 flex flex-col items-center justify-center p-10 text-center">
+                                <Loader2 size={48} className="text-blue-500 animate-spin mb-4" />
+                                <h3 className="text-lg font-semibold text-slate-900">Processing Document...</h3>
+                                <p className="text-slate-500 max-w-xs mt-2">We are analyzing <strong>{selectedRequest.file_name}</strong>. This usually takes a few seconds.</p>
+                             </div>
+                        ) : selectedRequest.status === 'failed' ? (
+                            <div className="flex-1 flex flex-col items-center justify-center p-10 text-center">
+                                <AlertCircle size={48} className="text-red-400 mb-4" />
+                                <h3 className="text-lg font-semibold text-red-700">Extraction Failed</h3>
+                                <p className="text-slate-500 max-w-xs mt-2">{selectedRequest.message || "Could not process this document."}</p>
+                             </div>
+                        ) : (
+                            // Success State
+                            <div className="flex-1 overflow-y-auto p-6 space-y-6 bg-slate-50/50">
+                                {/* KPI Row */}
+                                <div className="grid grid-cols-3 gap-4">
+                                    <div className="bg-white p-3 rounded-lg border border-slate-200 shadow-sm">
+                                        <span className="text-xs text-slate-500 uppercase">Confidence</span>
+                                        <div className="font-bold text-emerald-600 text-lg">
+                                            {selectedRequest.extracted_data?.overall_confidence_score 
+                                            ? (selectedRequest.extracted_data.overall_confidence_score * 100).toFixed(0) 
+                                            : '0'}%
+                                        </div>
+                                    </div>
+                                    <div className="bg-white p-3 rounded-lg border border-slate-200 shadow-sm">
+                                        <span className="text-xs text-slate-500 uppercase">Time</span>
+                                        <div className="font-bold text-slate-700 text-lg">{selectedRequest.processing_time || '0'}s</div>
+                                    </div>
+                                    <div className="bg-white p-3 rounded-lg border border-slate-200 shadow-sm">
+                                        <span className="text-xs text-slate-500 uppercase">Type</span>
+                                        <div className="font-bold text-slate-700 text-lg truncate">{selectedRequest.file_type ? selectedRequest.file_type.split('/')[1].toUpperCase() : 'PDF'}</div>
+                                    </div>
+                                </div>
+
+                                {/* Extraction Table */}
+                                <div className="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden">
+                                    <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 font-medium text-slate-700 flex items-center text-sm">
+                                        <FileText size={16} className="mr-2" /> Extracted Data
+                                    </div>
+                                    <div className="divide-y divide-slate-100">
+                                        {selectedRequest.extracted_data && Object.entries(selectedRequest.extracted_data).map(([key, data]) => {
+                                            if (['overall_confidence_score', 'processing_time', 'api_key_used'].includes(key)) return null;
+                                            
+                                            const displayValue = (typeof data === 'object' && data !== null) ? data.value : data;
+                                            const fieldScore = (typeof data === 'object' && data !== null) ? data.confidence_score : null;
+                                            const isMarkdownTable = typeof displayValue === 'string' && displayValue.includes('|') && displayValue.includes('\n');
+
+                                            return (
+                                                <div key={key} className="px-4 py-3 flex flex-col sm:flex-row sm:items-start justify-between hover:bg-slate-50">
+                                                    <div className="sm:w-1/3 mb-1 sm:mb-0 pt-1">
+                                                        <span className="text-xs font-bold uppercase tracking-wider text-slate-500">{key.replace(/_/g, ' ')}</span>
+                                                    </div>
+                                                    <div className="sm:w-2/3 pl-0 sm:pl-4 border-l-0 sm:border-l border-slate-100">
+                                                        <div className="text-sm text-slate-900 font-medium break-words">
+                                                            {isMarkdownTable ? <SimpleTableRenderer content={displayValue} /> : String(displayValue)}
+                                                        </div>
+                                                        {fieldScore && (
+                                                            <div className="text-[10px] text-emerald-600 mt-1 flex items-center font-medium">
+                                                                <CheckCircle size={10} className="mr-1" />
+                                                                Conf: {(fieldScore * 100).toFixed(0)}%
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                                
+                                {/* Raw JSON Toggle (Optional) */}
+                                <details className="group">
+                                    <summary className="flex items-center cursor-pointer text-xs text-slate-400 hover:text-slate-600">
+                                        <ChevronRight size={12} className="mr-1 group-open:rotate-90 transition-transform" />
+                                        View Raw JSON
+                                    </summary>
+                                    <pre className="mt-2 bg-slate-900 text-slate-50 p-4 rounded-lg text-xs overflow-x-auto max-h-40">
+                                        {JSON.stringify(selectedRequest, null, 2)}
+                                    </pre>
+                                </details>
+                            </div>
+                        )}
+                    </Card>
+                ) : (
+                    // Empty State (No file selected)
+                    <div className="flex-1 border-2 border-dashed border-slate-200 rounded-xl flex flex-col items-center justify-center text-slate-400 bg-slate-50/50">
+                        <div className="bg-white p-4 rounded-full shadow-sm mb-4">
+                            <FileText size={32} className="text-slate-300" />
+                        </div>
+                        <h3 className="text-lg font-medium text-slate-600">No Document Selected</h3>
+                        <p className="max-w-xs text-center mt-2 text-sm">Upload a new document on the left, or select a previous file to view results.</p>
+                    </div>
+                )}
+            </div>
+        </div>
+    </div>
+  );
+
+  const SettingsView = () => (
+    <div className="max-w-xl mx-auto mt-8">
+      <Card className="p-6">
+        <div className="flex items-center space-x-3 mb-6 border-b border-slate-100 pb-4">
+          <div className="p-2 bg-blue-100 text-blue-600 rounded-lg">
+            <Settings size={24} />
+          </div>
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900">Configuration</h2>
+            <p className="text-sm text-slate-500">Manage API connection</p>
+          </div>
+        </div>
+        <div className="space-y-5">
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">API Key</label>
+            <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="Bearer token" className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none" />
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">Project ID</label>
+            <input type="text" value={projectId} onChange={(e) => setProjectId(e.target.value)} className="w-full px-4 py-2 rounded-lg border border-slate-300 outline-none" />
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">Document Type ID</label>
+            <input type="text" value={docTypeId} onChange={(e) => setDocTypeId(e.target.value)} className="w-full px-4 py-2 rounded-lg border border-slate-300 outline-none" />
+          </div>
+          <button onClick={() => { setView('dashboard'); fetchSummary(); }} className="w-full bg-blue-600 text-white font-medium py-2 rounded-lg hover:bg-blue-700 mt-4">Save & Return</button>
+        </div>
+      </Card>
+    </div>
+  );
+
+  return (
+    <div className="flex h-screen bg-slate-50 font-sans text-slate-900">
+      {/* Sidebar */}
+      <aside className="w-64 bg-white border-r border-slate-200 flex-col hidden md:flex">
+        <div className="p-6 border-b border-slate-100">
+          <div className="flex items-center space-x-2 text-blue-600">
+            <FileText size={28} />
+            <span className="text-xl font-bold tracking-tight">DocAnalyzer</span>
+          </div>
+        </div>
+        <nav className="flex-1 p-4 space-y-1 overflow-y-auto">
+          <SidebarItem id="dashboard" icon={LayoutDashboard} label="Dashboard" />
+          <SidebarItem id="history" icon={History} label="History" />
+        </nav>
+        <div className="p-4 border-t border-slate-100">
+          <SidebarItem id="settings" icon={Settings} label="Settings" />
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        {/* Mobile Header */}
+        <div className="md:hidden bg-white border-b border-slate-200 p-4 flex items-center justify-between">
+            <div className="flex items-center space-x-2 text-blue-600"><FileText size={24} /><span className="font-bold">DocAnalyzer</span></div>
+            <button onClick={() => setView('settings')}><Settings size={24} className="text-slate-600" /></button>
+        </div>
+
+        <div className="flex-1 overflow-hidden p-4 md:p-8 flex flex-col">
+          {error && (
+             <div className="mb-6 bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg flex items-center justify-between shadow-sm flex-shrink-0">
+               <div className="flex items-center"><AlertCircle size={20} className="mr-2" /><span>{error}</span></div>
+               <button onClick={() => setError(null)}><X size={18} /></button>
+             </div>
+          )}
+
+          <div className="max-w-[1600px] mx-auto w-full h-full flex flex-col">
+            {/* View Switching Logic */}
+            <div className="flex-1 min-h-0">
+                {view === 'dashboard' && <DashboardView />}
+                {view === 'history' && <HistoryView />}
+                {view === 'settings' && <SettingsView />}
+            </div>
+          </div>
+        </div>
+      </main>
+      
+      {/* Mobile Footer Nav */}
+      <div className="md:hidden bg-white border-t border-slate-200 flex justify-around p-2 pb-safe">
+        <button onClick={() => setView('dashboard')} className={`p-2 rounded-lg ${view === 'dashboard' ? 'text-blue-600 bg-blue-50' : 'text-slate-500'}`}><LayoutDashboard size={24} /></button>
+        <button onClick={() => setView('history')} className={`p-2 rounded-lg ${view === 'history' ? 'text-blue-600 bg-blue-50' : 'text-slate-500'}`}><History size={24} /></button>
+        <button onClick={() => setView('settings')} className={`p-2 rounded-lg ${view === 'settings' ? 'text-blue-600 bg-blue-50' : 'text-slate-500'}`}><Settings size={24} /></button>
+      </div>
+    </div>
+  );
+}
