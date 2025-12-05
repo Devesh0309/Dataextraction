@@ -21,11 +21,11 @@ import {
 } from 'lucide-react';
 
 // --- Constants from Specification ---
-// Base URL defined in Spec [cite: 6]
+// Base URL defined in Spec
 const DEFAULT_BASE_URL = "https://api.doc-analyzer.bitxiatech.com"; 
-// Default Project ID [cite: 25]
+// Default Project ID
 const DEFAULT_PROJECT_ID = "68cbb926d7fd7fbf19a9945f"; 
-// Default Document Type ID [cite: 26]
+// Default Document Type ID
 const DEFAULT_DOC_TYPE_ID = "68cbbcc748a2a9f7fa16ec16"; 
 
 // --- Components ---
@@ -131,7 +131,7 @@ export default function App() {
 
   // --- API Helpers ---
   const getHeaders = () => ({
-    'Authorization': `Bearer ${apiKey}`, // [cite: 13]
+    'Authorization': `Bearer ${apiKey}`, //
   });
 
   const handleApiError = (err) => {
@@ -140,48 +140,103 @@ export default function App() {
     setTimeout(() => setError(null), 5000);
   };
 
-  // --- Excel Export Helper ---
+  // --- Excel Export Helper (UPDATED) ---
   const handleDownloadExcel = () => {
     if (!selectedRequest) return;
     const data = selectedRequest;
-    const rows = [];
 
-    rows.push({ Key: "METADATA", Value: "", Confidence: "" });
-    rows.push({ Key: "File Name", Value: data.file_name });
-    rows.push({ Key: "Request ID", Value: data.request_id });
-    rows.push({ Key: "Status", Value: data.status });
-    rows.push({ Key: "File Type", Value: data.file_type });
-    rows.push({ Key: "Upload Date", Value: data.requested_at });
-    rows.push({ Key: "Processing Time", Value: `${data.processing_time}s` });
-    rows.push({ Key: "", Value: "", Confidence: "" }); 
+    // We will build an "Array of Arrays" (AOA) which allows precise cell placement
+    const ws_data = [];
 
+    // 1. Header Row
+    ws_data.push(["Field / Key", "Value / Content", "Confidence"]);
+
+    // 2. Metadata
+    ws_data.push(["METADATA", "", ""]);
+    ws_data.push(["File Name", data.file_name, ""]);
+    ws_data.push(["Request ID", data.request_id, ""]);
+    ws_data.push(["Status", data.status, ""]);
+    ws_data.push(["File Type", data.file_type || "N/A", ""]);
+    ws_data.push(["Upload Date", data.requested_at, ""]);
+    ws_data.push(["Processing Time", `${data.processing_time}s`, ""]);
+    ws_data.push(["", "", ""]); // Spacer
+
+    // 3. Extracted Data
     if (data.extracted_data) {
-        rows.push({ Key: "EXTRACTED DATA", Value: "", Confidence: "" });
+        ws_data.push(["EXTRACTED DATA", "", ""]);
+
         Object.entries(data.extracted_data).forEach(([key, content]) => {
+            // Skip internal system fields
             if (['overall_confidence_score', 'processing_time', 'api_key_used'].includes(key)) return;
+
             let cellValue = content;
             let cellConf = "N/A";
+
+            // Extract value and confidence from object structure
             if (typeof content === 'object' && content !== null) {
                 cellValue = content.value;
                 cellConf = content.confidence_score ? (content.confidence_score * 100).toFixed(2) + '%' : "N/A";
             }
-            rows.push({
-                Key: key,
-                Value: typeof cellValue === 'string' ? cellValue : JSON.stringify(cellValue),
-                Confidence: cellConf
-            });
+
+            const stringValue = String(cellValue || "");
+
+            // --- TABLE DETECTION LOGIC ---
+            // Check if string looks like a Markdown table (has pipes and newlines)
+            const isTable = stringValue.includes('|') && stringValue.includes('\n') && stringValue.trim().length > 0;
+
+            if (isTable) {
+                // A. Add the Key name on one row
+                ws_data.push([key, "(See Table Below)", cellConf]);
+
+                // B. Parse the Markdown Table
+                const lines = stringValue.trim().split('\n');
+                
+                // Filter out markdown separator lines (e.g. |---|---|)
+                const tableRows = lines
+                    .filter(line => !line.match(/^\|?[\s-]+\|?$/)) 
+                    .map(line => {
+                        // Split by pipe
+                        const cells = line.split('|');
+                        // Remove empty first/last elements often caused by |start...end| format
+                        if (cells.length > 0 && cells[0].trim() === '') cells.shift();
+                        if (cells.length > 0 && cells[cells.length - 1].trim() === '') cells.pop();
+                        return cells.map(c => c.trim());
+                    });
+
+                // C. Insert Table Rows into Excel Data
+                // We indent by 1 column (push an empty string first) so it looks nested under the Key
+                tableRows.forEach(row => {
+                    ws_data.push(["", ...row]); 
+                });
+
+                // D. Add a small spacer after the table
+                ws_data.push(["", "", ""]); 
+
+            } else {
+                // Standard single-value field
+                ws_data.push([key, stringValue, cellConf]);
+            }
         });
+
+        // 4. Overall Confidence Footer
         if (data.extracted_data.overall_confidence_score) {
-            rows.push({ Key: "", Value: "", Confidence: "" });
-            rows.push({ Key: "Overall Confidence", Value: (data.extracted_data.overall_confidence_score * 100).toFixed(2) + '%', Confidence: "" });
+            ws_data.push(["", "", ""]);
+            ws_data.push(["Overall Confidence", (data.extracted_data.overall_confidence_score * 100).toFixed(2) + '%', ""]);
         }
     }
 
-    const worksheet = XLSX.utils.json_to_sheet(rows);
-    const wscols = [{ wch: 30 }, { wch: 60 }, { wch: 15 }];
+    // Convert AOA to Sheet
+    const worksheet = XLSX.utils.aoa_to_sheet(ws_data);
+
+    // Set Column Widths (A=30, B=40, C=15, D/E/F... for tables=15)
+    const wscols = [{ wch: 30 }, { wch: 40 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }];
     worksheet['!cols'] = wscols;
+
+    // Create Workbook
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Extraction Results");
+    
+    // Save File
     const fileName = `Extraction_${data.file_name || 'doc'}_${new Date().getTime()}.xlsx`;
     XLSX.writeFile(workbook, fileName);
   };
@@ -202,14 +257,14 @@ export default function App() {
   // IMPLEMENTATION OF GET /api/v1/processing/ 
   const fetchRequests = async () => {
     if (!apiKey) return;
-    // Using query parameters as defined in Spec [cite: 108]
+    // Using query parameters as defined in Spec
     const url = `${DEFAULT_BASE_URL}/api/v1/processing/?project_id=${projectId}&limit=50`; 
     setLoading(true);
     try {
       const res = await fetch(url, { headers: getHeaders() });
       if (!res.ok) throw new Error(`List fetch failed: ${res.status}`);
       const data = await res.json();
-      // Spec returns an array of request objects [cite: 115]
+      // Spec returns an array of request objects
       setRecentRequests(Array.isArray(data) ? data : []);
     } catch (err) {
       handleApiError(err);
@@ -228,7 +283,7 @@ export default function App() {
       const res = await fetch(url, { headers: getHeaders() });
       if (!res.ok) throw new Error(`Detail fetch failed: ${res.status}`);
       const data = await res.json();
-      // Spec returns detailed request object [cite: 184]
+      // Spec returns detailed request object
       setSelectedRequest(data);
     } catch (err) {
       handleApiError(err);
@@ -237,7 +292,7 @@ export default function App() {
     }
   };
 
-  // IMPLEMENTATION OF POST /api/v1/processing/ [cite: 27, 28]
+  // IMPLEMENTATION OF POST /api/v1/processing/
   const uploadDocument = async (file) => {
     if (!apiKey) {
       setError("Please configure API Key in Settings first.");
@@ -246,7 +301,7 @@ export default function App() {
     
     const url = `${DEFAULT_BASE_URL}/api/v1/processing/`;
     
-    // Using multipart/form-data as required by Spec [cite: 31]
+    // Using multipart/form-data as required by Spec
     const formData = new FormData();
     formData.append('project_id', projectId);
     formData.append('document_type_id', docTypeId);
